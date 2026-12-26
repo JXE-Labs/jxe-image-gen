@@ -1,11 +1,11 @@
 # AGENTS.md — `jxe-image-gen`
 
-Crash-safe async CLI for **fal.ai** (default) and **NVIDIA NIM** (`--nvidia`, prototyping only) (`uv`, Python 3.14, stdlib `sqlite3` WAL ledger).
+Crash-safe async CLI for **fal.ai** (default) and **Cloudflare Workers AI** (`--cf`, `--low` only) (`uv`, Python 3.14, stdlib `sqlite3` WAL ledger).
 
 ## Rules
 
 - Always run via `uv run` inside this repo (or `uv run --directory <path-to-jxe-image-gen>`).
-- Never hardcode, print, or commit `FAL_KEY` or `NVIDIA_API_KEY` (copy `.env.sample` → `.env`, untracked; pass via `uv run --env-file .env` or shell env).
+- Never hardcode, print, or commit `FAL_KEY`, `CLOUDFLARE_ACCOUNT_ID`, or `CLOUDFLARE_API_TOKEN` (copy `.env.sample` → `.env`, untracked; auto-loaded from `./.env` or package-root `.env` — shell env overrides).
 - Always draft at `--size 1k` (`$0.005` on `--low`, `$0.009` on `--medium`); promote **only approved winners** to `1.5k` (`$0.011`) or `2k` (`$0.014`). Never draft at `4k`.
 - Always pass `--aspect-ratio` explicitly (**no default** — exit `2` if omitted; valid: `auto` with `--ref` only, `21:9`, `2:1`, `16:9`, `3:2`, `7:5`, `4:3`, `5:4`, `1:1`, `4:5`, `3:4`, `5:7`, `2:3`, `9:16`, `1:2`).
 - Run `--dry-run --json` first when verifying prompts, boxes, or cost without spending credits.
@@ -17,13 +17,13 @@ Crash-safe async CLI for **fal.ai** (default) and **NVIDIA NIM** (`--nvidia`, pr
 - `--low` → `fal-ai/flux-2/klein/4b` (locked to `1k` / 1MP, `$0.005`; text-to-image only — `--box`/`--ref` and other sizes blocked with exit `2`)
 - `--medium` *(default)* → `blackforestlabs/flux-3/klein/text-to-image` (supports `--box` directly; auto-switches to `.../edit-image` when `--ref` is passed; sizes: `1k=$0.009`, `1.5k=$0.011`, `2k=$0.014`, `4k=$0.036`)
 - `--high` → `blackforestlabs/flux-3.1/fast/text-to-image` (supports `--box`; auto-switches to `.../edit-image` when `--ref` is passed; sizes: `1k=$0.015`, `2k=$0.04`, `4k=$0.11`; **no** `1.5k`, **no** `--seed` — exit `2` if passed; outputs `png`)
-- `--nvidia` *(optional provider flag; default is fal.ai)* → routes `--low` (`flux.2-klein-4b`) and `--medium` (`flux-3-image-klein`) to NVIDIA NIM (`$0.00`, ~40 RPM, sync JSON, `NVIDIA_API_KEY`). **`--high` blocked on `--nvidia` (exit `2`).** Free `build.nvidia.com` endpoints are **prototyping/dev only** — use fal.ai for final shipped commercial assets.
+- `--cf` *(optional provider flag; default is fal.ai)* → routes **`--low` only** (`@cf/black-forest-labs/flux-2-klein-4b`, 10k free Neurons/day ≈ 95 1K gens/day, `multipart/form-data`, supports local `--ref` up to 4 as `input_image_0..3`). Uses `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`. **Blocks `--medium`, `--high`, and `--box` (exit `2`).**
 
 ## When to Use Which Tier / Feature
 
 | Need | Tier & Flags | Why |
 |---|---|---|
-| Throwaway composition / background test | `--low --size 1k` | Cheapest (`$0.005` fal / `$0.00` `--nvidia`); no `--box`/`--ref`. |
+| Throwaway composition / background test | `--low --size 1k` (`--cf --low` for ~95 free/day) | Cheapest (`$0.005` fal / `$0.00` free CF); `--cf` supports local `--ref` edits (up to 4). |
 | Hero mood shots, packshots, lifestyle, drafts | `--medium --size 1k` | Default workhorse (`$0.009`); 2–3× cheaper than `--high`; supports `--seed`. |
 | Exact subject placement on canvas | `--box "label:ymin,xmin,ymax,xmax[:description]"` | Soft spatial placement (Klein & 3.1 Fast). Reference `<label>` in prompt. |
 | Restyle/relight existing SKU or multi-ref continuity | `--ref ./base.png` (up to 10) | Switches to `edit-image`; input refs `$0.00`. |
@@ -55,14 +55,13 @@ uv run jxe-image-gen generate \
   --box "sku:120,520,920,940:matte serum bottle" \
   --dry-run --json
 
-# 0. Free prototyping draft on NVIDIA NIM (uses NVIDIA_API_KEY; dev/test only)
+# 0. Free daily draft/edit on Cloudflare Workers AI (auto-loads .env; ~95 free 1K/day)
 uv run jxe-image-gen generate \
-  --nvidia \
+  --cf --low \
   --prompt "..." \
   --size 1k \
   --aspect-ratio 4:5 \
-  --seed 42 \
-  --out ./draft-nim.png
+  --out ./draft-cf.jpg
 
 # 1. Draft (default --medium, 1k = $0.009; --seed locks composition for A/B tweaks)
 uv run jxe-image-gen generate \
@@ -104,7 +103,7 @@ uv run jxe-image-gen list --status queued
 ## State & Tests
 
 - Config/constants: `src/jxe_image_gen/config.py` (endpoints, pricing, sizes, aspect ratios, `MAX_REFS=10`, `MAX_BOXES=32`).
-- Transport: `fal-client` for fal.ai (default); `httpx` for `--nvidia` and image downloads.
+- Transport: `fal-client` for fal.ai (default); `httpx` for `--cf` and image downloads.
 - Ledger DB: `~/.cache/jxe-images/jobs.db` (override with `--db`).
 - Image cache: `~/.cache/jxe-images/<sha256>.png`.
 - All SQL lives in `src/jxe_image_gen/store.py` (parameterized `?` queries; no ORM/query builder).

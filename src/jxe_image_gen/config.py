@@ -28,11 +28,9 @@ TIERS: dict[str, dict[str, Any]] = {
     },
 }
 
-NVIDIA_ENDPOINTS: dict[str, str | None] = {
-    "low": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b",
-    "medium": "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux-3-image-klein",
-    "high": None,
-}
+CF_API_BASE = "https://api.cloudflare.com/client/v4/accounts"
+CF_MODEL_LOW = "@cf/black-forest-labs/flux-2-klein-4b"
+CF_MAX_REFS = 4
 
 SIZE_MAP: dict[str, tuple[int, int]] = {
     "1k": (1024, 1024),
@@ -59,7 +57,6 @@ ASPECT_RATIOS: tuple[str, ...] = (
     "1:2",
 )
 
-NVIDIA_LOW_STEPS = 4
 MIN_DIM = 256
 MAX_DIM = 4096
 DIM_MULTIPLE = 16

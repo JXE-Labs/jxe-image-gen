@@ -1,4 +1,4 @@
-"""Minimal UNIX CLI for fal.ai (default) and NVIDIA NIM (--nvidia) image generation.
+"""Minimal UNIX CLI for fal.ai (default) and Cloudflare Workers AI (--cf) image generation.
 
 Commands:
   generate  Submit a new image/edit job (resumes queued or returns cached hit)
@@ -24,6 +24,9 @@ import httpx
 
 from .config import (
     ASPECT_RATIOS,
+    CF_API_BASE,
+    CF_MAX_REFS,
+    CF_MODEL_LOW,
     DEFAULT_INTERVAL_S,
     DEFAULT_TIMEOUT_S,
     DIM_MULTIPLE,
@@ -32,8 +35,6 @@ from .config import (
     MAX_DIM,
     MAX_REFS,
     MIN_DIM,
-    NVIDIA_ENDPOINTS,
-    NVIDIA_LOW_STEPS,
     SIZE_MAP,
     TIERS,
 )
@@ -70,13 +71,12 @@ def resolve_tier_model(
     if size not in cfg["allowed_sizes"]:
         allowed = ", ".join(cfg["allowed_sizes"])
         raise RuntimeError(f"Tier '--{tier}' only allows size(s): {allowed}")
-    if provider == "nvidia":
-        endpoint = NVIDIA_ENDPOINTS.get(tier)
-        if not endpoint:
-            raise RuntimeError(f"Tier '--{tier}' is not available on --nvidia; use fal.ai (omit --nvidia)")
-        if (has_refs or has_boxes) and tier == "low":
-            raise RuntimeError("Tier '--low' (flux.2-klein-4b) does not support --box/--ref; use --medium")
-        return endpoint, 0.0
+    if provider == "cf":
+        if tier != "low":
+            raise RuntimeError("Only '--low' (flux-2-klein-4b) is configured on --cf; use fal.ai for --medium/--high")
+        if has_boxes:
+            raise RuntimeError("Cloudflare flux-2-klein-4b does not support --box; use fal.ai --medium/--high")
+        return CF_MODEL_LOW, 0.0
     if (has_refs or has_boxes) and not cfg["edit_image"]:
         raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref; use --medium")
     if has_seed and tier == "high":
@@ -147,83 +147,65 @@ def _download_url(url: str, dest: Path) -> None:
     tmp.replace(dest)
 
 
-def _file_to_data_uri(ref: str) -> str:
-    p = Path(ref)
-    if not p.is_file():
-        return ref
-    mime = mimetypes.guess_type(p.name)[0] or "image/png"
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
-
-
-def _extract_nvidia_image_bytes(result: dict[str, Any]) -> bytes:
-    artifacts = result.get("artifacts")
-    if isinstance(artifacts, list) and artifacts and isinstance(artifacts[0], dict) and artifacts[0].get("base64"):
-        return base64.b64decode(artifacts[0]["base64"])
-    data = result.get("data")
-    if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("b64_json"):
-        return base64.b64decode(data[0]["b64_json"])
-    img = result.get("image")
-    if isinstance(img, str) and img:
-        return base64.b64decode(img.split(",", 1)[-1])
-    raise RuntimeError(f"No image data in NVIDIA NIM response keys: {sorted(result.keys())}")
-
-
-def _require_nvidia_key() -> str:
-    api_key = os.environ.get("NVIDIA_API_KEY")
-    if not api_key:
-        print("ERROR: NVIDIA_API_KEY environment variable is not set", file=sys.stderr)
+def _require_cf_creds() -> tuple[str, str]:
+    account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    missing = []
+    if not account_id:
+        missing.append("CLOUDFLARE_ACCOUNT_ID")
+    if not token:
+        missing.append("CLOUDFLARE_API_TOKEN")
+    if missing:
+        print(f"ERROR: missing environment variable(s): {', '.join(missing)}", file=sys.stderr)
         sys.exit(2)
-    return api_key
+    return account_id, token
 
 
-def _nvidia_post(endpoint: str, payload: dict[str, Any], timeout_s: float, api_key: str) -> dict[str, Any]:
+def _extract_cf_image_bytes(result: dict[str, Any]) -> tuple[bytes, str]:
+    if result.get("success") is False:
+        raise RuntimeError(f"Cloudflare API error: {result.get('errors')}")
+    container = result.get("result") if isinstance(result.get("result"), dict) else result
+    img = container.get("image")
+    if isinstance(img, str) and img:
+        raw = base64.b64decode(img.split(",", 1)[-1])
+        ext = ".jpg" if raw[:3] == b"\xff\xd8\xff" else ".png"
+        return raw, ext
+    raise RuntimeError(f"No image data in Cloudflare response keys: {sorted(container.keys())}")
+
+
+def _cf_post(
+    account_id: str,
+    token: str,
+    model: str,
+    data: dict[str, str],
+    refs: list[str],
+    timeout_s: float,
+) -> dict[str, Any]:
+    url = f"{CF_API_BASE}/{account_id}/ai/run/{model}"
+    files: dict[str, tuple[str, bytes, str]] = {}
+    for idx, ref in enumerate(refs):
+        p = Path(ref)
+        if not p.is_file():
+            raise RuntimeError(f"Cloudflare --ref must be a local file path: {ref}")
+        mime = mimetypes.guess_type(p.name)[0] or "image/png"
+        files[f"input_image_{idx}"] = (p.name, p.read_bytes(), mime)
+    # Use multipart/form-data even without refs (required by flux-2-klein-4b).
+    if files:
+        req_kwargs: dict[str, Any] = {"data": data, "files": files}
+    else:
+        req_kwargs = {"files": [(k, (None, v)) for k, v in data.items()]}
     try:
         resp = httpx.post(
-            endpoint,
-            json=payload,
-            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            url,
+            headers={"Authorization": f"Bearer {token}"},
             timeout=timeout_s,
+            **req_kwargs,
         )
         resp.raise_for_status()
         return resp.json()
     except httpx.HTTPStatusError as exc:
         detail = exc.response.text[:500]
-        raise RuntimeError(f"NVIDIA NIM HTTP {exc.response.status_code}: {detail}") from exc
-
-
-def _build_nvidia_payload(
-    tier: str,
-    prompt: str,
-    size: str,
-    aspect_ratio: str,
-    seed: int | None,
-    boxes: list[dict[str, Any]],
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {"prompt": prompt}
-    if aspect_ratio != "auto":
-        width, height = dimensions_for_aspect(size, aspect_ratio)
-        payload["width"] = width
-        payload["height"] = height
-    if tier == "low":
-        payload["steps"] = NVIDIA_LOW_STEPS
-    if seed is not None:
-        payload["seed"] = seed
-    if boxes:
-        # shortcut: NIM flux-3-image-klein uses 0..1000 [ymin,xmin,ymax,xmax]; verify live with NVIDIA_API_KEY.
-        payload["bounding_boxes"] = [
-            {
-                "label": b["label"],
-                "box": [
-                    round(b["box"]["y_min"] * 1000),
-                    round(b["box"]["x_min"] * 1000),
-                    round(b["box"]["y_max"] * 1000),
-                    round(b["box"]["x_max"] * 1000),
-                ],
-            }
-            for b in boxes
-        ]
-    return payload
+        raise RuntimeError(f"Cloudflare HTTP {exc.response.status_code}: {detail}") from exc
 
 
 def _require_fal_client() -> Any:
@@ -285,7 +267,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 2
     boxes = [parse_box(b) for b in args.box]
     has_refs = bool(args.ref)
-    provider = "nvidia" if args.nvidia else "fal"
+    provider = "cf" if args.cf else "fal"
+    if provider == "cf" and len(args.ref) > CF_MAX_REFS:
+        print(f"ERROR: at most {CF_MAX_REFS} --ref images allowed on --cf", file=sys.stderr)
+        return 2
     try:
         model, cost_est = resolve_tier_model(
             args.tier,
@@ -308,8 +293,15 @@ def cmd_generate(args: argparse.Namespace) -> int:
         refs=args.ref,
         boxes=boxes,
     )
-    if provider == "nvidia":
-        payload = _build_nvidia_payload(args.tier, args.prompt, args.size, args.aspect_ratio, args.seed, boxes)
+    if provider == "cf":
+        cf_data: dict[str, str] = {"prompt": args.prompt}
+        if args.aspect_ratio != "auto":
+            width, height = dimensions_for_aspect(args.size, args.aspect_ratio)
+            cf_data["width"] = str(width)
+            cf_data["height"] = str(height)
+        if args.seed is not None:
+            cf_data["seed"] = str(args.seed)
+        payload: dict[str, Any] = dict(cf_data)
     else:
         payload = {"prompt": args.prompt}
         if args.tier == "high":
@@ -352,11 +344,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
             _emit({"key": key, "status": "done", "cached": True, "path": str(dest), "cost_est_usd": 0.0}, args.json)
             return 0
 
-        if provider == "nvidia":
-            # Check key before upsert_submitting so a missing key never leaves a ghost row.
-            api_key = _require_nvidia_key()
-            if args.ref:
-                payload["image"] = [_file_to_data_uri(r) for r in args.ref]
+        if provider == "cf":
+            # Check creds before upsert_submitting so missing keys never leave a ghost row.
+            account_id, token = _require_cf_creds()
             store.upsert_submitting(
                 key=key,
                 model=model,
@@ -369,19 +359,19 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 cost_est=0.0,
             )
             try:
-                result = _nvidia_post(model, payload, args.timeout, api_key)
-                img_bytes = _extract_nvidia_image_bytes(result)
+                result = _cf_post(account_id, token, model, cf_data, args.ref, args.timeout)
+                img_bytes, ext = _extract_cf_image_bytes(result)
             except Exception as exc:
                 store.mark_status(key, "failed", str(exc))
-                print(f"ERROR: NVIDIA NIM request failed for {key[:12]}: {exc}", file=sys.stderr)
+                print(f"ERROR: Cloudflare request failed for {key[:12]}: {exc}", file=sys.stderr)
                 return 1
-            cache_dest = store.cache_file_for(key, ".png")
-            tmp = cache_dest.with_suffix(".png.tmp")
+            cache_dest = store.cache_file_for(key, ext)
+            tmp = cache_dest.with_suffix(ext + ".tmp")
             tmp.write_bytes(img_bytes)
             tmp.replace(cache_dest)
             store.mark_done(key, cache_dest)
             dest = _copy_if_requested(cache_dest, args.out)
-            _emit({"key": key, "status": "done", "provider": "nvidia", "path": str(dest), "cost_est_usd": 0.0}, args.json)
+            _emit({"key": key, "status": "done", "provider": "cf", "path": str(dest), "cost_est_usd": 0.0}, args.json)
             return 0
 
         if existing and existing.status == "unknown" and not args.force:
@@ -492,7 +482,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="jxe-image-gen", description="Crash-safe async CLI for fal.ai and NVIDIA NIM.")
+    p = argparse.ArgumentParser(prog="jxe-image-gen", description="Crash-safe async CLI for fal.ai and Cloudflare Workers AI.")
     p.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite ledger path (default: ~/.cache/jxe-images/jobs.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -504,7 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     tier_grp.add_argument("--medium", dest="tier", action="store_const", const="medium", help="Default workhorse (FLUX 3 Klein; text-to-image / edit-image)")
     tier_grp.add_argument("--high", dest="tier", action="store_const", const="high", help="Final keepers / hands / micro-text (FLUX 3.1 Fast; 1k/2k/4k)")
     g.set_defaults(tier="medium")
-    g.add_argument("--nvidia", action="store_true", help="Route through NVIDIA NIM (NVIDIA_API_KEY; --low/--medium only, prototyping terms)")
+    g.add_argument("--cf", action="store_true", help="Route --low (flux-2-klein-4b) through Cloudflare Workers AI (10k free neurons/day)")
     g.add_argument("--size", choices=list(SIZE_MAP.keys()), default="1k")
     g.add_argument("--aspect-ratio", default=None, help=f"Required (no default): {', '.join(ASPECT_RATIOS)}")
     g.add_argument("--seed", type=int, default=None)
@@ -533,7 +523,28 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _load_dotenv() -> None:
+    """Load KEY=VALUE from ./.env or package-root .env without overriding shell env."""
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"]
+    seen: set[Path] = set()
+    for path in candidates:
+        rp = path.resolve()
+        if rp in seen or not rp.is_file():
+            continue
+        seen.add(rp)
+        for line in rp.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _load_dotenv()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

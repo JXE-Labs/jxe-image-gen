@@ -1,7 +1,7 @@
 [project]
 name = "jxe-image-gen"
 version = "0.1.0"
-description = "Crash-safe async CLI for fal.ai (default) and NVIDIA NIM with SQLite job ledger and cache"
+description = "Crash-safe async CLI for fal.ai (default) and Cloudflare Workers AI (--cf) with SQLite job ledger and cache"
 requires-python = ">=3.14"
 dependencies = [
     "fal-client>=0.5",
