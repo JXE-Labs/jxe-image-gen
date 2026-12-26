@@ -14,7 +14,7 @@ from jxe_image_gen.store import JobStore, make_job_key
 
 class TestStoreAndCli(unittest.TestCase):
     def test_cost_math(self) -> None:
-        self.assertAlmostEqual(estimate_cost("1k", "low"), 0.003)
+        self.assertAlmostEqual(estimate_cost("1k", "low"), 0.005)
         self.assertAlmostEqual(estimate_cost("1k", "medium"), 0.009)
         self.assertAlmostEqual(estimate_cost("1.5k", "medium"), 0.011)
         self.assertAlmostEqual(estimate_cost("2k", "medium"), 0.014)
@@ -24,13 +24,25 @@ class TestStoreAndCli(unittest.TestCase):
         self.assertAlmostEqual(estimate_cost("4k", "high"), 0.11)
 
     def test_tier_routing_and_guards(self) -> None:
-        self.assertEqual(resolve_tier_model("low", "1k", False, False, False, "1:1")[0], "fal-ai/flux/schnell")
+        self.assertEqual(resolve_tier_model("low", "1k", False, False, False, "1:1")[0], "fal-ai/flux-2/klein/4b")
         self.assertEqual(resolve_tier_model("medium", "1k", False, False, False, "1:1")[0], "blackforestlabs/flux-3/klein/text-to-image")
         # --box alone stays on text-to-image; --ref routes to edit-image.
         self.assertEqual(resolve_tier_model("medium", "1k", False, True, False, "16:9")[0], "blackforestlabs/flux-3/klein/text-to-image")
         self.assertEqual(resolve_tier_model("medium", "1k", True, False, False, "auto")[0], "blackforestlabs/flux-3/klein/edit-image")
         self.assertEqual(resolve_tier_model("high", "1k", False, False, False, "4:5")[0], "blackforestlabs/flux-3.1/fast/text-to-image")
         self.assertEqual(resolve_tier_model("high", "2k", True, False, False, "auto")[0], "blackforestlabs/flux-3.1/fast/edit-image")
+        self.assertEqual(
+            resolve_tier_model("low", "1k", False, False, False, "1:1", "nvidia"),
+            ("https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b", 0.0),
+        )
+        self.assertEqual(
+            resolve_tier_model("medium", "1k", False, True, True, "16:9", "nvidia"),
+            ("https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux-3-image-klein", 0.0),
+        )
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("high", "1k", False, False, False, "1:1", "nvidia")
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("low", "1k", False, True, False, "1:1", "nvidia")
         self.assertEqual(dimensions_for_aspect("1k", "1:1"), (1024, 1024))
         self.assertEqual(dimensions_for_aspect("1k", "16:9"), (1360, 768))
         with self.assertRaises(RuntimeError):
@@ -56,6 +68,8 @@ class TestStoreAndCli(unittest.TestCase):
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "16:9", "--high", "--size", "2k", "--box", "a:100,200,500,600", "--dry-run"]), 0)
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--low", "--size", "2k", "--dry-run"]), 2)
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--low", "--box", "a:0,0,50,50", "--dry-run"]), 2)
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--nvidia", "--high", "--dry-run"]), 2)
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "16:9", "--nvidia", "--box", "sku:100,200,800,900", "--dry-run"]), 0)
 
     def test_parse_box_validation(self) -> None:
         self.assertEqual(
@@ -141,6 +155,45 @@ class TestStoreAndCli(unittest.TestCase):
                 rc2 = main(["--db", str(db), "generate", "--prompt", "hero bottle", "--aspect-ratio", "4:5", "--out", str(out)])
                 self.assertEqual(rc2, 0)
                 self.assertEqual(out.read_bytes(), b"fake-png")
+
+    def test_nvidia_mock_and_cache_hit(self) -> None:
+        import base64
+
+        b64 = base64.b64encode(b"nim-png").decode("ascii")
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "jobs.db"
+            out = Path(td) / "nim.png"
+            # Missing NVIDIA_API_KEY must exit 2 before inserting any ledger row.
+            with mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["--db", str(db), "generate", "--nvidia", "--prompt", "no key", "--aspect-ratio", "1:1"])
+                self.assertEqual(cm.exception.code, 2)
+                st = JobStore(db)
+                try:
+                    self.assertEqual(st.list_jobs(), [])
+                finally:
+                    st.close()
+            with (
+                mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "nvapi-test"}),
+                mock.patch("jxe_image_gen.cli._nvidia_post", return_value={"artifacts": [{"base64": b64}]}) as m_post,
+            ):
+                rc1 = main([
+                    "--db", str(db), "generate",
+                    "--nvidia", "--prompt", "serum bottle", "--aspect-ratio", "1:1",
+                    "--out", str(out),
+                ])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(out.read_bytes(), b"nim-png")
+                self.assertEqual(m_post.call_count, 1)
+                out.unlink()
+                rc2 = main([
+                    "--db", str(db), "generate",
+                    "--nvidia", "--prompt", "serum bottle", "--aspect-ratio", "1:1",
+                    "--out", str(out),
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(out.read_bytes(), b"nim-png")
+                self.assertEqual(m_post.call_count, 1)
 
     def test_dry_run_offline(self) -> None:
         with tempfile.TemporaryDirectory() as td:

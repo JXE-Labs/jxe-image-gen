@@ -1,4 +1,4 @@
-"""Minimal UNIX CLI for FLUX 3 Image Klein via fal.ai.
+"""Minimal UNIX CLI for fal.ai (default) and NVIDIA NIM (--nvidia) image generation.
 
 Commands:
   generate  Submit a new image/edit job (resumes queued or returns cached hit)
@@ -9,76 +9,44 @@ Commands:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
+import mimetypes
 import os
 import shutil
 import sys
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .store import DEFAULT_DB_PATH, Job, JobStore, make_job_key
+import httpx
 
-TIERS: dict[str, dict[str, Any]] = {
-    "low": {
-        "enabled": True,
-        "text_to_image": "fal-ai/flux/schnell",
-        "edit_image": None,
-        "allowed_sizes": ("1k",),
-        "prices_usd": {"1k": 0.003},
-    },
-    "medium": {
-        "enabled": True,
-        "text_to_image": "blackforestlabs/flux-3/klein/text-to-image",
-        "edit_image": "blackforestlabs/flux-3/klein/edit-image",
-        "allowed_sizes": ("1k", "1.5k", "2k", "4k"),
-        "prices_usd": {"1k": 0.009, "1.5k": 0.011, "2k": 0.014, "4k": 0.036},
-    },
-    "high": {
-        "enabled": True,
-        "text_to_image": "blackforestlabs/flux-3.1/fast/text-to-image",
-        "edit_image": "blackforestlabs/flux-3.1/fast/edit-image",
-        "allowed_sizes": ("1k", "2k", "4k"),
-        "prices_usd": {"1k": 0.015, "2k": 0.04, "4k": 0.11},
-    },
-}
-
-SIZE_MAP: dict[str, tuple[int, int]] = {
-    "1k": (1024, 1024),
-    "1.5k": (1440, 1440),
-    "2k": (2048, 2048),
-    "4k": (4096, 4096),
-}
-
-
-ASPECT_RATIOS: tuple[str, ...] = (
-    "auto",
-    "21:9",
-    "2:1",
-    "16:9",
-    "3:2",
-    "7:5",
-    "4:3",
-    "5:4",
-    "1:1",
-    "4:5",
-    "3:4",
-    "5:7",
-    "2:3",
-    "9:16",
-    "1:2",
+from .config import (
+    ASPECT_RATIOS,
+    DEFAULT_INTERVAL_S,
+    DEFAULT_TIMEOUT_S,
+    DIM_MULTIPLE,
+    DOWNLOAD_TIMEOUT_S,
+    MAX_BOXES,
+    MAX_DIM,
+    MAX_REFS,
+    MIN_DIM,
+    NVIDIA_ENDPOINTS,
+    NVIDIA_LOW_STEPS,
+    SIZE_MAP,
+    TIERS,
 )
+from .store import DEFAULT_DB_PATH, Job, JobStore, make_job_key
 
 
 def dimensions_for_aspect(size: str, aspect_ratio: str) -> tuple[int, int]:
-    """Compute (width, height) matching tier pixel area, rounded to multiples of 16."""
+    """Compute (width, height) matching tier pixel area, rounded to DIM_MULTIPLE."""
     base = SIZE_MAP[size][0]
     rw, rh = (int(x) for x in aspect_ratio.split(":"))
     area = base * base
-    w = max(256, min(4096, round(math.sqrt(area * rw / rh) / 16) * 16))
-    h = max(256, min(4096, round(math.sqrt(area * rh / rw) / 16) * 16))
+    w = max(MIN_DIM, min(MAX_DIM, round(math.sqrt(area * rw / rh) / DIM_MULTIPLE) * DIM_MULTIPLE))
+    h = max(MIN_DIM, min(MAX_DIM, round(math.sqrt(area * rh / rw) / DIM_MULTIPLE) * DIM_MULTIPLE))
     return w, h
 
 
@@ -89,6 +57,7 @@ def resolve_tier_model(
     has_boxes: bool = False,
     has_seed: bool = False,
     aspect_ratio: str | None = None,
+    provider: str = "fal",
 ) -> tuple[str, float]:
     cfg = TIERS[tier]
     if not cfg["enabled"]:
@@ -101,6 +70,13 @@ def resolve_tier_model(
     if size not in cfg["allowed_sizes"]:
         allowed = ", ".join(cfg["allowed_sizes"])
         raise RuntimeError(f"Tier '--{tier}' only allows size(s): {allowed}")
+    if provider == "nvidia":
+        endpoint = NVIDIA_ENDPOINTS.get(tier)
+        if not endpoint:
+            raise RuntimeError(f"Tier '--{tier}' is not available on --nvidia; use fal.ai (omit --nvidia)")
+        if (has_refs or has_boxes) and tier == "low":
+            raise RuntimeError("Tier '--low' (flux.2-klein-4b) does not support --box/--ref; use --medium")
+        return endpoint, 0.0
     if (has_refs or has_boxes) and not cfg["edit_image"]:
         raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref; use --medium")
     if has_seed and tier == "high":
@@ -165,9 +141,89 @@ def _extract_image_url(result: dict[str, Any]) -> str:
 
 def _download_url(url: str, dest: Path) -> None:
     tmp = dest.with_suffix(dest.suffix + ".tmp")
-    with urllib.request.urlopen(url, timeout=60) as resp:
-        tmp.write_bytes(resp.read())
+    resp = httpx.get(url, timeout=DOWNLOAD_TIMEOUT_S, follow_redirects=True)
+    resp.raise_for_status()
+    tmp.write_bytes(resp.content)
     tmp.replace(dest)
+
+
+def _file_to_data_uri(ref: str) -> str:
+    p = Path(ref)
+    if not p.is_file():
+        return ref
+    mime = mimetypes.guess_type(p.name)[0] or "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def _extract_nvidia_image_bytes(result: dict[str, Any]) -> bytes:
+    artifacts = result.get("artifacts")
+    if isinstance(artifacts, list) and artifacts and isinstance(artifacts[0], dict) and artifacts[0].get("base64"):
+        return base64.b64decode(artifacts[0]["base64"])
+    data = result.get("data")
+    if isinstance(data, list) and data and isinstance(data[0], dict) and data[0].get("b64_json"):
+        return base64.b64decode(data[0]["b64_json"])
+    img = result.get("image")
+    if isinstance(img, str) and img:
+        return base64.b64decode(img.split(",", 1)[-1])
+    raise RuntimeError(f"No image data in NVIDIA NIM response keys: {sorted(result.keys())}")
+
+
+def _require_nvidia_key() -> str:
+    api_key = os.environ.get("NVIDIA_API_KEY")
+    if not api_key:
+        print("ERROR: NVIDIA_API_KEY environment variable is not set", file=sys.stderr)
+        sys.exit(2)
+    return api_key
+
+
+def _nvidia_post(endpoint: str, payload: dict[str, Any], timeout_s: float, api_key: str) -> dict[str, Any]:
+    try:
+        resp = httpx.post(
+            endpoint,
+            json=payload,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=timeout_s,
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text[:500]
+        raise RuntimeError(f"NVIDIA NIM HTTP {exc.response.status_code}: {detail}") from exc
+
+
+def _build_nvidia_payload(
+    tier: str,
+    prompt: str,
+    size: str,
+    aspect_ratio: str,
+    seed: int | None,
+    boxes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"prompt": prompt}
+    if aspect_ratio != "auto":
+        width, height = dimensions_for_aspect(size, aspect_ratio)
+        payload["width"] = width
+        payload["height"] = height
+    if tier == "low":
+        payload["steps"] = NVIDIA_LOW_STEPS
+    if seed is not None:
+        payload["seed"] = seed
+    if boxes:
+        # shortcut: NIM flux-3-image-klein uses 0..1000 [ymin,xmin,ymax,xmax]; verify live with NVIDIA_API_KEY.
+        payload["bounding_boxes"] = [
+            {
+                "label": b["label"],
+                "box": [
+                    round(b["box"]["y_min"] * 1000),
+                    round(b["box"]["x_min"] * 1000),
+                    round(b["box"]["y_max"] * 1000),
+                    round(b["box"]["x_max"] * 1000),
+                ],
+            }
+            for b in boxes
+        ]
+    return payload
 
 
 def _require_fal_client() -> Any:
@@ -221,8 +277,15 @@ def _emit(data: Any, as_json: bool) -> None:
 
 
 def cmd_generate(args: argparse.Namespace) -> int:
+    if len(args.ref) > MAX_REFS:
+        print(f"ERROR: at most {MAX_REFS} --ref images allowed", file=sys.stderr)
+        return 2
+    if len(args.box) > MAX_BOXES:
+        print(f"ERROR: at most {MAX_BOXES} --box entries allowed", file=sys.stderr)
+        return 2
     boxes = [parse_box(b) for b in args.box]
     has_refs = bool(args.ref)
+    provider = "nvidia" if args.nvidia else "fal"
     try:
         model, cost_est = resolve_tier_model(
             args.tier,
@@ -231,6 +294,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             bool(boxes),
             args.seed is not None,
             args.aspect_ratio,
+            provider,
         )
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -244,22 +308,25 @@ def cmd_generate(args: argparse.Namespace) -> int:
         refs=args.ref,
         boxes=boxes,
     )
-    payload: dict[str, Any] = {"prompt": args.prompt}
-    if args.tier == "high":
-        # OpenAPI: flux-3.1/fast takes resolution + aspect_ratio + output_format (defaults to jpeg), no seed/image_size.
-        payload["resolution"] = args.size
-        payload["aspect_ratio"] = args.aspect_ratio
-        payload["output_format"] = "png"
+    if provider == "nvidia":
+        payload = _build_nvidia_payload(args.tier, args.prompt, args.size, args.aspect_ratio, args.seed, boxes)
     else:
-        if args.aspect_ratio != "auto":
-            width, height = dimensions_for_aspect(args.size, args.aspect_ratio)
-            payload["image_size"] = {"width": width, "height": height}
-        if args.tier == "medium":
+        payload = {"prompt": args.prompt}
+        if args.tier == "high":
+            # OpenAPI: flux-3.1/fast takes resolution + aspect_ratio + output_format (defaults to jpeg), no seed/image_size.
+            payload["resolution"] = args.size
+            payload["aspect_ratio"] = args.aspect_ratio
             payload["output_format"] = "png"
-        if args.seed is not None:
-            payload["seed"] = args.seed
-    if boxes:
-        payload["bounding_boxes"] = boxes
+        else:
+            if args.aspect_ratio != "auto":
+                width, height = dimensions_for_aspect(args.size, args.aspect_ratio)
+                payload["image_size"] = {"width": width, "height": height}
+            if args.tier in ("low", "medium"):
+                payload["output_format"] = "png"
+            if args.seed is not None:
+                payload["seed"] = args.seed
+        if boxes:
+            payload["bounding_boxes"] = boxes
 
     store = JobStore(Path(args.db))
     try:
@@ -267,6 +334,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         if args.dry_run:
             info = {
                 "dry_run": True,
+                "provider": provider,
                 "tier": args.tier,
                 "mode": "edit-image" if has_refs else "text-to-image",
                 "key": key,
@@ -282,6 +350,38 @@ def cmd_generate(args: argparse.Namespace) -> int:
         if existing and existing.status == "done" and existing.cache_path and Path(existing.cache_path).is_file():
             dest = _copy_if_requested(Path(existing.cache_path), args.out)
             _emit({"key": key, "status": "done", "cached": True, "path": str(dest), "cost_est_usd": 0.0}, args.json)
+            return 0
+
+        if provider == "nvidia":
+            # Check key before upsert_submitting so a missing key never leaves a ghost row.
+            api_key = _require_nvidia_key()
+            if args.ref:
+                payload["image"] = [_file_to_data_uri(r) for r in args.ref]
+            store.upsert_submitting(
+                key=key,
+                model=model,
+                prompt=args.prompt,
+                size=args.size,
+                seed=args.seed,
+                refs=args.ref,
+                boxes=boxes,
+                out_path=args.out,
+                cost_est=0.0,
+            )
+            try:
+                result = _nvidia_post(model, payload, args.timeout, api_key)
+                img_bytes = _extract_nvidia_image_bytes(result)
+            except Exception as exc:
+                store.mark_status(key, "failed", str(exc))
+                print(f"ERROR: NVIDIA NIM request failed for {key[:12]}: {exc}", file=sys.stderr)
+                return 1
+            cache_dest = store.cache_file_for(key, ".png")
+            tmp = cache_dest.with_suffix(".png.tmp")
+            tmp.write_bytes(img_bytes)
+            tmp.replace(cache_dest)
+            store.mark_done(key, cache_dest)
+            dest = _copy_if_requested(cache_dest, args.out)
+            _emit({"key": key, "status": "done", "provider": "nvidia", "path": str(dest), "cost_est_usd": 0.0}, args.json)
             return 0
 
         if existing and existing.status == "unknown" and not args.force:
@@ -392,7 +492,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="jxe-image-gen", description="Crash-safe async FLUX 3 Image Klein CLI (fal.ai).")
+    p = argparse.ArgumentParser(prog="jxe-image-gen", description="Crash-safe async CLI for fal.ai and NVIDIA NIM.")
     p.add_argument("--db", default=str(DEFAULT_DB_PATH), help="SQLite ledger path (default: ~/.cache/jxe-images/jobs.db)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -400,18 +500,19 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--prompt", required=True)
     g.add_argument("--out", default=None, help="Output file path to copy finished PNG into")
     tier_grp = g.add_mutually_exclusive_group()
-    tier_grp.add_argument("--low", dest="tier", action="store_const", const="low", help="Fast drafts/backgrounds (fal-ai/flux/schnell; no --box/--ref)")
+    tier_grp.add_argument("--low", dest="tier", action="store_const", const="low", help="Fast drafts (FLUX.2 Klein 4B; 1k only, no --box/--ref)")
     tier_grp.add_argument("--medium", dest="tier", action="store_const", const="medium", help="Default workhorse (FLUX 3 Klein; text-to-image / edit-image)")
     tier_grp.add_argument("--high", dest="tier", action="store_const", const="high", help="Final keepers / hands / micro-text (FLUX 3.1 Fast; 1k/2k/4k)")
     g.set_defaults(tier="medium")
+    g.add_argument("--nvidia", action="store_true", help="Route through NVIDIA NIM (NVIDIA_API_KEY; --low/--medium only, prototyping terms)")
     g.add_argument("--size", choices=list(SIZE_MAP.keys()), default="1k")
     g.add_argument("--aspect-ratio", default=None, help=f"Required (no default): {', '.join(ASPECT_RATIOS)}")
     g.add_argument("--seed", type=int, default=None)
     g.add_argument("--ref", action="append", default=[], help="Reference image path or URL (repeatable, up to 10)")
     g.add_argument("--box", action="append", default=[], help="Bounding box 'label:ymin,xmin,ymax,xmax[:description]' (0..1000)")
     g.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True, help="Wait/poll until complete (default: true)")
-    g.add_argument("--timeout", type=float, default=120.0)
-    g.add_argument("--interval", type=float, default=2.0)
+    g.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    g.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S)
     g.add_argument("--dry-run", action="store_true", help="Validate payload, estimate cost, and check cache without API call")
     g.add_argument("--force", action="store_true", help="Allow resubmitting a job marked 'unknown'")
     g.add_argument("--json", action="store_true")
@@ -419,8 +520,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     pl = sub.add_parser("poll", help="Resume polling queued/in_progress jobs")
     pl.add_argument("--key", default=None)
-    pl.add_argument("--timeout", type=float, default=120.0)
-    pl.add_argument("--interval", type=float, default=2.0)
+    pl.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    pl.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S)
     pl.add_argument("--json", action="store_true")
     pl.set_defaults(func=cmd_poll)
 
