@@ -25,24 +25,26 @@ TIERS: dict[str, dict[str, Any]] = {
         "enabled": True,
         "text_to_image": "fal-ai/flux/schnell",
         "edit_image": None,
-        "prices_usd": {"768sq": 0.003, "1k": 0.003, "1.5k": 0.006, "2k": 0.012, "4k": 0.048},
+        "allowed_sizes": ("1k",),
+        "prices_usd": {"1k": 0.003},
     },
     "medium": {
         "enabled": True,
         "text_to_image": "blackforestlabs/flux-3/klein/text-to-image",
         "edit_image": "blackforestlabs/flux-3/klein/edit-image",
-        "prices_usd": {"768sq": 0.008, "1k": 0.009, "1.5k": 0.011, "2k": 0.014, "4k": 0.036},
+        "allowed_sizes": ("1k", "1.5k", "2k", "4k"),
+        "prices_usd": {"1k": 0.009, "1.5k": 0.011, "2k": 0.014, "4k": 0.036},
     },
     "high": {
         "enabled": False,
         "text_to_image": "blackforestlabs/flux-3.1/fast/text-to-image",
         "edit_image": "blackforestlabs/flux-3.1/fast/edit-image",
-        "prices_usd": {"768sq": 0.015, "1k": 0.015, "1.5k": 0.020, "2k": 0.025, "4k": 0.060},
+        "allowed_sizes": ("1k", "1.5k", "2k", "4k"),
+        "prices_usd": {"1k": 0.015, "1.5k": 0.020, "2k": 0.025, "4k": 0.060},
     },
 }
 
 SIZE_MAP: dict[str, tuple[int, int]] = {
-    "768sq": (768, 768),
     "1k": (1024, 1024),
     "1.5k": (1440, 1440),
     "2k": (2048, 2048),
@@ -50,16 +52,17 @@ SIZE_MAP: dict[str, tuple[int, int]] = {
 }
 
 
-def resolve_tier_model(tier: str, size: str, is_edit: bool) -> tuple[str, float]:
+def resolve_tier_model(tier: str, size: str, has_refs: bool, has_boxes: bool = False) -> tuple[str, float]:
     cfg = TIERS[tier]
     if not cfg["enabled"]:
         raise RuntimeError(f"Tier '--{tier}' is currently disabled")
-    if is_edit:
-        model = cfg["edit_image"]
-        if not model:
-            raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref edits; use --medium")
-    else:
-        model = cfg["text_to_image"]
+    if size not in cfg["allowed_sizes"]:
+        allowed = ", ".join(cfg["allowed_sizes"])
+        raise RuntimeError(f"Tier '--{tier}' only allows size(s): {allowed}")
+    if (has_refs or has_boxes) and not cfg["edit_image"]:
+        raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref; use --medium")
+    # fal.ai supports bounding_boxes on text-to-image too; edit-image requires image_urls (--ref).
+    model = cfg["edit_image"] if has_refs else cfg["text_to_image"]
     return str(model), float(cfg["prices_usd"][size])
 
 
@@ -84,7 +87,7 @@ def parse_box(raw: str) -> dict[str, Any]:
             raise ValueError(f"Invalid --box '{raw}': coordinates must be 0..1000")
     if ymin >= ymax or xmin >= xmax:
         raise ValueError(f"Invalid --box '{raw}': require ymin < ymax and xmin < xmax")
-    return {"id": box_id, "box": [ymin, xmin, ymax, xmax]}
+    return {"label": box_id, "box": [round(v / 1000, 4) for v in (ymin, xmin, ymax, xmax)]}
 
 
 def _copy_if_requested(src: Path, out_path: str | None) -> Path:
@@ -165,9 +168,9 @@ def _emit(data: Any, as_json: bool) -> None:
 
 def cmd_generate(args: argparse.Namespace) -> int:
     boxes = [parse_box(b) for b in args.box]
-    is_edit = bool(args.ref or boxes)
+    has_refs = bool(args.ref)
     try:
-        model, cost_est = resolve_tier_model(args.tier, args.size, is_edit)
+        model, cost_est = resolve_tier_model(args.tier, args.size, has_refs, bool(boxes))
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -196,7 +199,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             info = {
                 "dry_run": True,
                 "tier": args.tier,
-                "mode": "edit-image" if is_edit else "text-to-image",
+                "mode": "edit-image" if has_refs else "text-to-image",
                 "key": key,
                 "model": model,
                 "cost_est_usd": cost_est,
@@ -235,7 +238,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             for ref in args.ref:
                 p = Path(ref)
                 uploaded.append(fal_client.upload_file(str(p)) if p.is_file() else ref)
-            payload["reference_images"] = uploaded
+            payload["image_urls"] = uploaded
 
         store.upsert_submitting(
             key=key,

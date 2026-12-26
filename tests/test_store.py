@@ -15,7 +15,6 @@ from jxe_image_gen.store import JobStore, make_job_key
 class TestStoreAndCli(unittest.TestCase):
     def test_cost_math(self) -> None:
         self.assertAlmostEqual(estimate_cost("1k", "low"), 0.003)
-        self.assertAlmostEqual(estimate_cost("768sq", "medium"), 0.008)
         self.assertAlmostEqual(estimate_cost("1k", "medium"), 0.009)
         self.assertAlmostEqual(estimate_cost("1.5k", "medium"), 0.011)
         self.assertAlmostEqual(estimate_cost("2k", "medium"), 0.014)
@@ -23,20 +22,27 @@ class TestStoreAndCli(unittest.TestCase):
         self.assertAlmostEqual(estimate_cost("1k", "high"), 0.015)
 
     def test_tier_routing_and_guards(self) -> None:
-        self.assertEqual(resolve_tier_model("low", "1k", False)[0], "fal-ai/flux/schnell")
-        self.assertEqual(resolve_tier_model("medium", "1k", False)[0], "blackforestlabs/flux-3/klein/text-to-image")
-        self.assertEqual(resolve_tier_model("medium", "1k", True)[0], "blackforestlabs/flux-3/klein/edit-image")
+        self.assertEqual(resolve_tier_model("low", "1k", False, False)[0], "fal-ai/flux/schnell")
+        self.assertEqual(resolve_tier_model("medium", "1k", False, False)[0], "blackforestlabs/flux-3/klein/text-to-image")
+        # --box alone stays on text-to-image; --ref routes to edit-image.
+        self.assertEqual(resolve_tier_model("medium", "1k", False, True)[0], "blackforestlabs/flux-3/klein/text-to-image")
+        self.assertEqual(resolve_tier_model("medium", "1k", True, False)[0], "blackforestlabs/flux-3/klein/edit-image")
         with self.assertRaises(RuntimeError):
-            resolve_tier_model("low", "1k", True)
+            resolve_tier_model("low", "2k", False, False)
         with self.assertRaises(RuntimeError):
-            resolve_tier_model("high", "1k", False)
+            resolve_tier_model("low", "1k", False, True)
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("low", "1k", True, False)
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("high", "1k", False, False)
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "jobs.db"
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--high", "--dry-run"]), 2)
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--low", "--size", "2k", "--dry-run"]), 2)
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--low", "--box", "a:0,0,50,50", "--dry-run"]), 2)
 
     def test_parse_box_validation(self) -> None:
-        self.assertEqual(parse_box("hero:100,520,920,940"), {"id": "hero", "box": [100, 520, 920, 940]})
+        self.assertEqual(parse_box("hero:100,520,920,940"), {"label": "hero", "box": [0.1, 0.52, 0.92, 0.94]})
         for bad in ("no-colon", ":0,0,10,10", "a:0,0,10", "a:-1,0,10,10", "a:0,0,1001,10", "a:500,0,200,10"):
             with self.assertRaises(ValueError):
                 parse_box(bad)

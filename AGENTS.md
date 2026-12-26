@@ -6,15 +6,15 @@ Crash-safe async CLI for **FLUX 3 Image Klein** via **fal.ai** (`uv`, Python 3.1
 
 - Always run via `uv run` inside this repo (or `uv run --directory <path-to-jxe-image-gen>`).
 - Never hardcode, print, or commit `FAL_KEY` (lives in untracked `.env` or shell env).
-- Always draft at `--size 768sq` (`$0.008`) or `1k` (`$0.009`); promote **only approved winners** to `1.5k` (`$0.011`) or `2k` (`$0.014`). Never draft at `4k`.
+- Always draft at `--size 1k` (`$0.003` on `--low`, `$0.009` on `--medium`); promote **only approved winners** to `1.5k` (`$0.011`) or `2k` (`$0.014`). Never draft at `4k`.
 - Run `--dry-run --json` first when verifying prompts, boxes, or cost without spending credits.
 - Never blindly retry a job with `status='unknown'` (exit `2`) — check fal.ai dashboard first; only pass `--force` when confirmed unbilled.
 - Never AI-generate before/after proof photos or fake clinical imagery.
 
 ## Model Tiers (no raw `--model` flag)
 
-- `--low` → `fal-ai/flux/schnell` (`$0.003`/MP; text-to-image only — `--box`/`--ref` blocked with exit `2`)
-- `--medium` *(default)* → `blackforestlabs/flux-3/klein/text-to-image` (or `.../edit-image` automatically when `--ref`/`--box` passed; `768sq=$0.008`, `1k=$0.009`, `1.5k=$0.011`, `2k=$0.014`, `4k=$0.036`)
+- `--low` → `fal-ai/flux/schnell` (locked to `1k` / 1MP, `$0.003`; text-to-image only — `--box`/`--ref` and other sizes blocked with exit `2`)
+- `--medium` *(default)* → `blackforestlabs/flux-3/klein/text-to-image` (supports `--box` directly; auto-switches to `.../edit-image` when `--ref` is passed; sizes: `1k=$0.009`, `1.5k=$0.011`, `2k=$0.014`, `4k=$0.036`)
 - `--high` → `blackforestlabs/flux-3.1/fast/{text-to-image,edit-image}` (**disabled**, exit `2`)
 
 ## Commands
