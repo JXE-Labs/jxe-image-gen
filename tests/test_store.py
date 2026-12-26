@@ -8,15 +8,32 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from jxe_image_gen.cli import estimate_cost, main, parse_box
+from jxe_image_gen.cli import TIERS, estimate_cost, main, parse_box, resolve_tier_model
 from jxe_image_gen.store import JobStore, make_job_key
 
 
 class TestStoreAndCli(unittest.TestCase):
     def test_cost_math(self) -> None:
-        self.assertAlmostEqual(estimate_cost("1k"), 0.009)
-        self.assertAlmostEqual(estimate_cost("1.5k"), 0.010667)
-        self.assertAlmostEqual(estimate_cost("2k"), 0.014001)
+        self.assertAlmostEqual(estimate_cost("1k", "low"), 0.003)
+        self.assertAlmostEqual(estimate_cost("768sq", "medium"), 0.008)
+        self.assertAlmostEqual(estimate_cost("1k", "medium"), 0.009)
+        self.assertAlmostEqual(estimate_cost("1.5k", "medium"), 0.011)
+        self.assertAlmostEqual(estimate_cost("2k", "medium"), 0.014)
+        self.assertAlmostEqual(estimate_cost("4k", "medium"), 0.036)
+        self.assertAlmostEqual(estimate_cost("1k", "high"), 0.015)
+
+    def test_tier_routing_and_guards(self) -> None:
+        self.assertEqual(resolve_tier_model("low", "1k", False)[0], "fal-ai/flux/schnell")
+        self.assertEqual(resolve_tier_model("medium", "1k", False)[0], "blackforestlabs/flux-3/klein/text-to-image")
+        self.assertEqual(resolve_tier_model("medium", "1k", True)[0], "blackforestlabs/flux-3/klein/edit-image")
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("low", "1k", True)
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("high", "1k", False)
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "jobs.db"
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--high", "--dry-run"]), 2)
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--low", "--box", "a:0,0,50,50", "--dry-run"]), 2)
 
     def test_parse_box_validation(self) -> None:
         self.assertEqual(parse_box("hero:100,520,920,940"), {"id": "hero", "box": [100, 520, 920, 940]})
@@ -40,9 +57,9 @@ class TestStoreAndCli(unittest.TestCase):
             db = Path(td) / "jobs.db"
             store = JobStore(db)
             try:
-                key = make_job_key(model="m", prompt="serum", size="1k", seed=1, refs=[], boxes=[])
+                key = make_job_key(model=TIERS["medium"]["text_to_image"], prompt="serum", size="1k", seed=1, refs=[], boxes=[])
                 store.upsert_submitting(
-                    key=key, model="m", prompt="serum", size="1k", seed=1,
+                    key=key, model=TIERS["medium"]["text_to_image"], prompt="serum", size="1k", seed=1,
                     refs=[], boxes=[], out_path=str(Path(td) / "out.png"), cost_est=0.009,
                 )
                 self.assertEqual(store.get(key).status, "submitting")  # type: ignore[union-attr]
@@ -50,13 +67,13 @@ class TestStoreAndCli(unittest.TestCase):
                 self.assertEqual(len(store.pending_jobs()), 1)
                 store.mark_status(key, "unknown", "dropped POST")
                 self.assertEqual(len(store.pending_jobs()), 0)
-                rc = main(["--db", str(db), "generate", "--prompt", "serum", "--size", "1k", "--seed", "1", "--model", "m"])
+                rc = main(["--db", str(db), "generate", "--prompt", "serum", "--size", "1k", "--seed", "1", "--medium"])
                 self.assertEqual(rc, 2)
                 cache_file = store.cache_file_for(key, ".png")
                 cache_file.write_bytes(b"png-bytes")
                 store.mark_done(key, cache_file)
                 out_file = Path(td) / "out.png"
-                rc2 = main(["--db", str(db), "generate", "--prompt", "serum", "--size", "1k", "--seed", "1", "--model", "m", "--out", str(out_file)])
+                rc2 = main(["--db", str(db), "generate", "--prompt", "serum", "--size", "1k", "--seed", "1", "--medium", "--out", str(out_file)])
                 self.assertEqual(rc2, 0)
                 self.assertEqual(out_file.read_bytes(), b"png-bytes")
             finally:

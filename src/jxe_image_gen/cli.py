@@ -20,25 +20,51 @@ from typing import Any
 
 from .store import DEFAULT_DB_PATH, Job, JobStore, make_job_key
 
-# Default fal.ai endpoint — override with --model when needed.
-DEFAULT_MODEL = "fal-ai/flux-3-klein"
-
-SIZE_MAP: dict[str, tuple[int, int, float]] = {
-    "768sq": (768, 768, 0.59),
-    "1k": (1024, 1024, 1.0),
-    "1.5k": (1440, 1440, 2.0),
-    "2k": (2048, 2048, 4.0),
-    "4k": (4096, 4096, 16.0),
+TIERS: dict[str, dict[str, Any]] = {
+    "low": {
+        "enabled": True,
+        "text_to_image": "fal-ai/flux/schnell",
+        "edit_image": None,
+        "prices_usd": {"768sq": 0.003, "1k": 0.003, "1.5k": 0.006, "2k": 0.012, "4k": 0.048},
+    },
+    "medium": {
+        "enabled": True,
+        "text_to_image": "blackforestlabs/flux-3/klein/text-to-image",
+        "edit_image": "blackforestlabs/flux-3/klein/edit-image",
+        "prices_usd": {"768sq": 0.008, "1k": 0.009, "1.5k": 0.011, "2k": 0.014, "4k": 0.036},
+    },
+    "high": {
+        "enabled": False,
+        "text_to_image": "blackforestlabs/flux-3.1/fast/text-to-image",
+        "edit_image": "blackforestlabs/flux-3.1/fast/edit-image",
+        "prices_usd": {"768sq": 0.015, "1k": 0.015, "1.5k": 0.020, "2k": 0.025, "4k": 0.060},
+    },
 }
 
-FIRST_MP_USD = 0.009
-EXTRA_MP_USD = 0.001667
+SIZE_MAP: dict[str, tuple[int, int]] = {
+    "768sq": (768, 768),
+    "1k": (1024, 1024),
+    "1.5k": (1440, 1440),
+    "2k": (2048, 2048),
+    "4k": (4096, 4096),
+}
 
 
-def estimate_cost(size: str) -> float:
-    _, _, mp = SIZE_MAP[size]
-    extra = max(0.0, mp - 1.0)
-    return round(FIRST_MP_USD + extra * EXTRA_MP_USD, 6)
+def resolve_tier_model(tier: str, size: str, is_edit: bool) -> tuple[str, float]:
+    cfg = TIERS[tier]
+    if not cfg["enabled"]:
+        raise RuntimeError(f"Tier '--{tier}' is currently disabled")
+    if is_edit:
+        model = cfg["edit_image"]
+        if not model:
+            raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref edits; use --medium")
+    else:
+        model = cfg["text_to_image"]
+    return str(model), float(cfg["prices_usd"][size])
+
+
+def estimate_cost(size: str, tier: str = "medium") -> float:
+    return float(TIERS[tier]["prices_usd"][size])
 
 
 def parse_box(raw: str) -> dict[str, Any]:
@@ -139,10 +165,15 @@ def _emit(data: Any, as_json: bool) -> None:
 
 def cmd_generate(args: argparse.Namespace) -> int:
     boxes = [parse_box(b) for b in args.box]
-    width, height, _ = SIZE_MAP[args.size]
-    cost_est = estimate_cost(args.size)
+    is_edit = bool(args.ref or boxes)
+    try:
+        model, cost_est = resolve_tier_model(args.tier, args.size, is_edit)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    width, height = SIZE_MAP[args.size]
     key = make_job_key(
-        model=args.model,
+        model=model,
         prompt=args.prompt,
         size=args.size,
         seed=args.seed,
@@ -164,8 +195,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         if args.dry_run:
             info = {
                 "dry_run": True,
+                "tier": args.tier,
+                "mode": "edit-image" if is_edit else "text-to-image",
                 "key": key,
-                "model": args.model,
+                "model": model,
                 "cost_est_usd": cost_est,
                 "existing_status": existing.status if existing else None,
                 "payload": payload,
@@ -206,7 +239,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
         store.upsert_submitting(
             key=key,
-            model=args.model,
+            model=model,
             prompt=args.prompt,
             size=args.size,
             seed=args.seed,
@@ -216,7 +249,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
             cost_est=cost_est,
         )
         try:
-            handle = fal_client.submit(args.model, arguments=payload)
+            handle = fal_client.submit(model, arguments=payload)
         except Exception as exc:
             # Mark unknown so a dropped POST never silently double-bills on retry.
             store.mark_status(key, "unknown", str(exc))
@@ -294,7 +327,11 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("generate", help="Generate or edit an image (resumes queued / uses cache)")
     g.add_argument("--prompt", required=True)
     g.add_argument("--out", default=None, help="Output file path to copy finished PNG into")
-    g.add_argument("--model", default=DEFAULT_MODEL)
+    tier_grp = g.add_mutually_exclusive_group()
+    tier_grp.add_argument("--low", dest="tier", action="store_const", const="low", help="Fast drafts/backgrounds (fal-ai/flux/schnell; no --box/--ref)")
+    tier_grp.add_argument("--medium", dest="tier", action="store_const", const="medium", help="Default workhorse (FLUX 3 Klein; text-to-image / edit-image)")
+    tier_grp.add_argument("--high", dest="tier", action="store_const", const="high", help="FLUX 3.1 Fast (currently disabled)")
+    g.set_defaults(tier="medium")
     g.add_argument("--size", choices=list(SIZE_MAP.keys()), default="1k")
     g.add_argument("--seed", type=int, default=None)
     g.add_argument("--ref", action="append", default=[], help="Reference image path or URL (repeatable, up to 10)")
