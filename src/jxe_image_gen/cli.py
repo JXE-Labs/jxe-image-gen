@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
@@ -36,11 +37,11 @@ TIERS: dict[str, dict[str, Any]] = {
         "prices_usd": {"1k": 0.009, "1.5k": 0.011, "2k": 0.014, "4k": 0.036},
     },
     "high": {
-        "enabled": False,
+        "enabled": True,
         "text_to_image": "blackforestlabs/flux-3.1/fast/text-to-image",
         "edit_image": "blackforestlabs/flux-3.1/fast/edit-image",
-        "allowed_sizes": ("1k", "1.5k", "2k", "4k"),
-        "prices_usd": {"1k": 0.015, "1.5k": 0.020, "2k": 0.025, "4k": 0.060},
+        "allowed_sizes": ("1k", "2k", "4k"),
+        "prices_usd": {"1k": 0.015, "2k": 0.04, "4k": 0.11},
     },
 }
 
@@ -52,15 +53,58 @@ SIZE_MAP: dict[str, tuple[int, int]] = {
 }
 
 
-def resolve_tier_model(tier: str, size: str, has_refs: bool, has_boxes: bool = False) -> tuple[str, float]:
+ASPECT_RATIOS: tuple[str, ...] = (
+    "auto",
+    "21:9",
+    "2:1",
+    "16:9",
+    "3:2",
+    "7:5",
+    "4:3",
+    "5:4",
+    "1:1",
+    "4:5",
+    "3:4",
+    "5:7",
+    "2:3",
+    "9:16",
+    "1:2",
+)
+
+
+def dimensions_for_aspect(size: str, aspect_ratio: str) -> tuple[int, int]:
+    """Compute (width, height) matching tier pixel area, rounded to multiples of 16."""
+    base = SIZE_MAP[size][0]
+    rw, rh = (int(x) for x in aspect_ratio.split(":"))
+    area = base * base
+    w = max(256, min(4096, round(math.sqrt(area * rw / rh) / 16) * 16))
+    h = max(256, min(4096, round(math.sqrt(area * rh / rw) / 16) * 16))
+    return w, h
+
+
+def resolve_tier_model(
+    tier: str,
+    size: str,
+    has_refs: bool,
+    has_boxes: bool = False,
+    has_seed: bool = False,
+    aspect_ratio: str | None = None,
+) -> tuple[str, float]:
     cfg = TIERS[tier]
     if not cfg["enabled"]:
         raise RuntimeError(f"Tier '--{tier}' is currently disabled")
+    if not aspect_ratio or aspect_ratio not in ASPECT_RATIOS:
+        opts = ", ".join(ASPECT_RATIOS)
+        raise RuntimeError(f"Missing/invalid --aspect-ratio. Choose one of: {opts}")
+    if aspect_ratio == "auto" and not has_refs:
+        raise RuntimeError("--aspect-ratio auto requires --ref; specify an explicit ratio")
     if size not in cfg["allowed_sizes"]:
         allowed = ", ".join(cfg["allowed_sizes"])
         raise RuntimeError(f"Tier '--{tier}' only allows size(s): {allowed}")
     if (has_refs or has_boxes) and not cfg["edit_image"]:
         raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref; use --medium")
+    if has_seed and tier == "high":
+        raise RuntimeError("Tier '--high' (flux-3.1/fast) does not support --seed")
     # fal.ai supports bounding_boxes on text-to-image too; edit-image requires image_urls (--ref).
     model = cfg["edit_image"] if has_refs else cfg["text_to_image"]
     return str(model), float(cfg["prices_usd"][size])
@@ -71,23 +115,33 @@ def estimate_cost(size: str, tier: str = "medium") -> float:
 
 
 def parse_box(raw: str) -> dict[str, Any]:
-    """Parse 'id:ymin,xmin,ymax,xmax' with coordinates on 0..1000 grid."""
-    if ":" not in raw:
-        raise ValueError(f"Invalid --box '{raw}': expected 'id:ymin,xmin,ymax,xmax'")
-    box_id, coords_str = raw.split(":", 1)
-    box_id = box_id.strip()
-    if not box_id:
-        raise ValueError(f"Invalid --box '{raw}': empty id")
-    parts = [p.strip() for p in coords_str.split(",")]
-    if len(parts) != 4:
+    """Parse 'label:ymin,xmin,ymax,xmax[:description]' with coords on 0..1000 grid."""
+    parts = raw.split(":", 2)
+    if len(parts) < 2:
+        raise ValueError(f"Invalid --box '{raw}': expected 'label:ymin,xmin,ymax,xmax[:description]'")
+    label = parts[0].strip()
+    if not label:
+        raise ValueError(f"Invalid --box '{raw}': empty label")
+    coords = [p.strip() for p in parts[1].split(",")]
+    if len(coords) != 4:
         raise ValueError(f"Invalid --box '{raw}': expected 4 coordinates")
-    ymin, xmin, ymax, xmax = (int(p) for p in parts)
+    ymin, xmin, ymax, xmax = (int(p) for p in coords)
     for v in (ymin, xmin, ymax, xmax):
         if not (0 <= v <= 1000):
             raise ValueError(f"Invalid --box '{raw}': coordinates must be 0..1000")
     if ymin >= ymax or xmin >= xmax:
         raise ValueError(f"Invalid --box '{raw}': require ymin < ymax and xmin < xmax")
-    return {"label": box_id, "box": [round(v / 1000, 4) for v in (ymin, xmin, ymax, xmax)]}
+    desc = parts[2].strip() if len(parts) == 3 and parts[2].strip() else label
+    return {
+        "label": label,
+        "description": desc,
+        "box": {
+            "x_min": round(xmin / 1000, 4),
+            "y_min": round(ymin / 1000, 4),
+            "x_max": round(xmax / 1000, 4),
+            "y_max": round(ymax / 1000, 4),
+        },
+    }
 
 
 def _copy_if_requested(src: Path, out_path: str | None) -> Path:
@@ -170,25 +224,40 @@ def cmd_generate(args: argparse.Namespace) -> int:
     boxes = [parse_box(b) for b in args.box]
     has_refs = bool(args.ref)
     try:
-        model, cost_est = resolve_tier_model(args.tier, args.size, has_refs, bool(boxes))
+        model, cost_est = resolve_tier_model(
+            args.tier,
+            args.size,
+            has_refs,
+            bool(boxes),
+            args.seed is not None,
+            args.aspect_ratio,
+        )
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-    width, height = SIZE_MAP[args.size]
     key = make_job_key(
         model=model,
         prompt=args.prompt,
         size=args.size,
+        aspect_ratio=args.aspect_ratio,
         seed=args.seed,
         refs=args.ref,
         boxes=boxes,
     )
-    payload: dict[str, Any] = {
-        "prompt": args.prompt,
-        "image_size": {"width": width, "height": height},
-    }
-    if args.seed is not None:
-        payload["seed"] = args.seed
+    payload: dict[str, Any] = {"prompt": args.prompt}
+    if args.tier == "high":
+        # OpenAPI: flux-3.1/fast takes resolution + aspect_ratio + output_format (defaults to jpeg), no seed/image_size.
+        payload["resolution"] = args.size
+        payload["aspect_ratio"] = args.aspect_ratio
+        payload["output_format"] = "png"
+    else:
+        if args.aspect_ratio != "auto":
+            width, height = dimensions_for_aspect(args.size, args.aspect_ratio)
+            payload["image_size"] = {"width": width, "height": height}
+        if args.tier == "medium":
+            payload["output_format"] = "png"
+        if args.seed is not None:
+            payload["seed"] = args.seed
     if boxes:
         payload["bounding_boxes"] = boxes
 
@@ -333,12 +402,13 @@ def build_parser() -> argparse.ArgumentParser:
     tier_grp = g.add_mutually_exclusive_group()
     tier_grp.add_argument("--low", dest="tier", action="store_const", const="low", help="Fast drafts/backgrounds (fal-ai/flux/schnell; no --box/--ref)")
     tier_grp.add_argument("--medium", dest="tier", action="store_const", const="medium", help="Default workhorse (FLUX 3 Klein; text-to-image / edit-image)")
-    tier_grp.add_argument("--high", dest="tier", action="store_const", const="high", help="FLUX 3.1 Fast (currently disabled)")
+    tier_grp.add_argument("--high", dest="tier", action="store_const", const="high", help="Final keepers / hands / micro-text (FLUX 3.1 Fast; 1k/2k/4k)")
     g.set_defaults(tier="medium")
     g.add_argument("--size", choices=list(SIZE_MAP.keys()), default="1k")
+    g.add_argument("--aspect-ratio", default=None, help=f"Required (no default): {', '.join(ASPECT_RATIOS)}")
     g.add_argument("--seed", type=int, default=None)
     g.add_argument("--ref", action="append", default=[], help="Reference image path or URL (repeatable, up to 10)")
-    g.add_argument("--box", action="append", default=[], help="Bounding box 'id:ymin,xmin,ymax,xmax' (0..1000)")
+    g.add_argument("--box", action="append", default=[], help="Bounding box 'label:ymin,xmin,ymax,xmax[:description]' (0..1000)")
     g.add_argument("--wait", action=argparse.BooleanOptionalAction, default=True, help="Wait/poll until complete (default: true)")
     g.add_argument("--timeout", type=float, default=120.0)
     g.add_argument("--interval", type=float, default=2.0)
