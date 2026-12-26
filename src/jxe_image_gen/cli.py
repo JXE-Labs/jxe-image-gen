@@ -76,6 +76,10 @@ def resolve_tier_model(
             raise RuntimeError("Only '--low' (flux-2-klein-4b) is configured on --cf; use fal.ai for --medium/--high")
         if has_boxes:
             raise RuntimeError("Cloudflare flux-2-klein-4b does not support --box; use fal.ai --medium/--high")
+        if aspect_ratio == "auto":
+            raise RuntimeError(
+                "Cloudflare flux-2-klein-4b does not preserve ref aspect with '--aspect-ratio auto'; pass an explicit ratio"
+            )
         return CF_MODEL_LOW, 0.0
     if (has_refs or has_boxes) and not cfg["edit_image"]:
         raise RuntimeError(f"Tier '--{tier}' ({cfg['text_to_image']}) does not support --box/--ref; use --medium")
@@ -124,6 +128,11 @@ def _copy_if_requested(src: Path, out_path: str | None) -> Path:
     if not out_path:
         return src
     dest = Path(out_path)
+    # Keep file extension truthful (e.g., Cloudflare returns JPEG bytes even if --out ends in .png).
+    if src.suffix and dest.suffix.lower() not in ("", src.suffix.lower()):
+        jpg_pair = {dest.suffix.lower(), src.suffix.lower()} == {".jpg", ".jpeg"}
+        if not jpg_pair:
+            dest = dest.with_suffix(src.suffix)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest)
     return dest

@@ -36,9 +36,11 @@ class TestStoreAndCli(unittest.TestCase):
             ("@cf/black-forest-labs/flux-2-klein-4b", 0.0),
         )
         self.assertEqual(
-            resolve_tier_model("low", "1k", True, False, False, "auto", "cf"),
+            resolve_tier_model("low", "1k", True, False, False, "16:9", "cf"),
             ("@cf/black-forest-labs/flux-2-klein-4b", 0.0),
         )
+        with self.assertRaises(RuntimeError):
+            resolve_tier_model("low", "1k", True, False, False, "auto", "cf")
         with self.assertRaises(RuntimeError):
             resolve_tier_model("medium", "1k", False, False, False, "1:1", "cf")
         with self.assertRaises(RuntimeError):
@@ -73,6 +75,7 @@ class TestStoreAndCli(unittest.TestCase):
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--cf", "--dry-run"]), 2)
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--cf", "--low", "--dry-run"]), 0)
             self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "1:1", "--cf", "--low", "--box", "sku:100,200,800,900", "--dry-run"]), 2)
+            self.assertEqual(main(["--db", str(db), "generate", "--prompt", "x", "--aspect-ratio", "auto", "--ref", "x.png", "--cf", "--low", "--dry-run"]), 2)
 
     def test_parse_box_validation(self) -> None:
         self.assertEqual(
@@ -162,10 +165,11 @@ class TestStoreAndCli(unittest.TestCase):
     def test_cf_mock_and_cache_hit(self) -> None:
         import base64
 
-        b64 = base64.b64encode(b"cf-png").decode("ascii")
+        b64 = base64.b64encode(b"\xff\xd8\xffcf-jpg").decode("ascii")
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "jobs.db"
             out = Path(td) / "cf.png"
+            out_jpg = Path(td) / "cf.jpg"
             # Missing CF creds must exit 2 before inserting any ledger row.
             with (
                 mock.patch("jxe_image_gen.cli._load_dotenv"),
@@ -189,16 +193,16 @@ class TestStoreAndCli(unittest.TestCase):
                     "--out", str(out),
                 ])
                 self.assertEqual(rc1, 0)
-                self.assertEqual(out.read_bytes(), b"cf-png")
+                self.assertEqual(out_jpg.read_bytes(), b"\xff\xd8\xffcf-jpg")
                 self.assertEqual(m_post.call_count, 1)
-                out.unlink()
+                out_jpg.unlink()
                 rc2 = main([
                     "--db", str(db), "generate",
                     "--cf", "--low", "--prompt", "serum bottle", "--aspect-ratio", "1:1",
-                    "--out", str(out),
+                    "--out", str(out_jpg),
                 ])
                 self.assertEqual(rc2, 0)
-                self.assertEqual(out.read_bytes(), b"cf-png")
+                self.assertEqual(out_jpg.read_bytes(), b"\xff\xd8\xffcf-jpg")
                 self.assertEqual(m_post.call_count, 1)
 
     def test_dry_run_offline(self) -> None:

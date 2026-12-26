@@ -7,7 +7,7 @@ Crash-safe async CLI for **fal.ai** (default) and **Cloudflare Workers AI** (`--
 - Always run via `uv run` inside this repo (or `uv run --directory <path-to-jxe-image-gen>`).
 - Never hardcode, print, or commit `FAL_KEY`, `CLOUDFLARE_ACCOUNT_ID`, or `CLOUDFLARE_API_TOKEN` (copy `.env.sample` → `.env`, untracked; auto-loaded from `./.env` or package-root `.env` — shell env overrides).
 - Always draft at `--size 1k` (`$0.005` on `--low`, `$0.009` on `--medium`); promote **only approved winners** to `1.5k` (`$0.011`) or `2k` (`$0.014`). Never draft at `4k`.
-- Always pass `--aspect-ratio` explicitly (**no default** — exit `2` if omitted; valid: `auto` with `--ref` only, `21:9`, `2:1`, `16:9`, `3:2`, `7:5`, `4:3`, `5:4`, `1:1`, `4:5`, `3:4`, `5:7`, `2:3`, `9:16`, `1:2`).
+- Always pass `--aspect-ratio` explicitly (**no default** — exit `2` if omitted; valid: `auto` with fal.ai `--ref` only, `21:9`, `2:1`, `16:9`, `3:2`, `7:5`, `4:3`, `5:4`, `1:1`, `4:5`, `3:4`, `5:7`, `2:3`, `9:16`, `1:2`).
 - Run `--dry-run --json` first when verifying prompts, boxes, or cost without spending credits.
 - Never blindly retry a job with `status='unknown'` (exit `2`) — check fal.ai dashboard first; only pass `--force` when confirmed unbilled.
 - Never AI-generate before/after proof photos or fake clinical imagery.
@@ -17,7 +17,7 @@ Crash-safe async CLI for **fal.ai** (default) and **Cloudflare Workers AI** (`--
 - `--low` → `fal-ai/flux-2/klein/4b` (locked to `1k` / 1MP, `$0.005`; text-to-image only — `--box`/`--ref` and other sizes blocked with exit `2`)
 - `--medium` *(default)* → `blackforestlabs/flux-3/klein/text-to-image` (supports `--box` directly; auto-switches to `.../edit-image` when `--ref` is passed; sizes: `1k=$0.009`, `1.5k=$0.011`, `2k=$0.014`, `4k=$0.036`)
 - `--high` → `blackforestlabs/flux-3.1/fast/text-to-image` (supports `--box`; auto-switches to `.../edit-image` when `--ref` is passed; sizes: `1k=$0.015`, `2k=$0.04`, `4k=$0.11`; **no** `1.5k`, **no** `--seed` — exit `2` if passed; outputs `png`)
-- `--cf` *(optional provider flag; default is fal.ai)* → routes **`--low` only** (`@cf/black-forest-labs/flux-2-klein-4b`, 10k free Neurons/day ≈ 95 1K gens/day, `multipart/form-data`, supports local `--ref` up to 4 as `input_image_0..3`). Uses `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`. **Blocks `--medium`, `--high`, and `--box` (exit `2`).**
+- `--cf` *(optional provider flag; default is fal.ai)* → routes **`--low` only** (`@cf/black-forest-labs/flux-2-klein-4b`, 10k free Neurons/day ≈ 95 1K gens/day, `multipart/form-data`, supports `--seed` and local `--ref` up to 4 as `input_image_0..3`). Uses `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN`. **Blocks `--medium`, `--high`, `--box`, and `--aspect-ratio auto` (exit `2`, always pass an explicit ratio matching your ref).** Returns JPEG bytes; `--out` suffix auto-matches `.jpg`.
 
 ## When to Use Which Tier / Feature
 
